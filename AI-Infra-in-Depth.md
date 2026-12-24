@@ -1272,13 +1272,11 @@ $$\ell'_{\text{旧}}=r\cdot \ell_{\text{old}},\qquad r=e^{m_{\text{old}}-m'}$$
   - 不同输出可以并行计算；
   - 同一输出的归约和后续运算则必须按依赖顺序执行。
 - **浮点舍入**进一步限制了变换。原程序将 FP32 累加结果舍入为 BF16，再激活，融合后的程序也要在激活之前执行 round_to_bf16。中间值可以从寄存器直接传给激活，但这次舍入仍然存在。数据存放位置与数值格式是两项独立选择。
-- 整行量化 scale 如何约束分块计算顺序？ 一行包含 256 个元素，分成两个块，每块各含 128 个元素，两个块的首个元素分别为 1 和 10，其余为零。量化使用 E4M3FN 格式：一种含符号位、四位指数（指数偏置为7，即需要减去7）和三位尾数的八位浮点表示，最大有限值为 448（在 E4M3FN 中，**指数位 1111 加尾数位 111** 被保留为 NaN，不能用来表示普通数值，所以最大有限值的尾数只能取 110）。scale 由整行最大绝对值决定；随后做点积，权重仅第一个元素为 1。因此结果完全取决于第一个元素如何量化。因此尾数位为 110 时：
+- 整行量化 scale 如何约束分块计算顺序？ 一行包含 256 个元素，分成两个块，每块各含 128 个元素，两个块的首个元素分别为 1 和 10，其余为零。量化使用 E4M3FN 格式：一种含符号位、四位指数（指数偏置为7，即需要减去7）和三位尾数的八位浮点表示，最大有限值为 448（在 E4M3FN 中，**指数位 1111 加尾数位 111** 被保留为 NaN，不能用来表示普通数值，所以最大有限值的尾数只能取 110）。scale 由整行最大绝对值决定；随后做点积，权重仅第一个元素为 1。因此结果完全取决于第一个元素如何量化。$(1.m_1m_2m_3)_2 =1+m_1\times2^{-1}+m_2\times2^{-2}+m_3\times2^{-3}$因此尾数位为 110 时：
 
   - E4M3FN 格式：浮点数的 3 位尾数不是直接当作整数使用，而是表示**小数部分**，各位权重依次为 $2^{-1}$、$2^{-2}$、$2^{-3}$。前面还有一个隐含的整数位 1：
 
-  # $(1.m_1m_2m_3)_2 =1+m_1\times2^{-1}+m_2\times2^{-2}+m_3\times2^{-3}$
-
-  # $(1.110)_2 =1+1\times\frac12+1\times\frac14+0\times\frac18 =1.75$
+  $$(1.110)_2 =1+1\times\frac12+1\times\frac14+0\times\frac18 =1.75$$
 
 ### 5.4.4 AKG：用 isl schedule 安排计算与搬移
 
@@ -1286,7 +1284,7 @@ AKG 是华为开发并已开源的神经网络算子自动生成编译器，面�
 
 在矩阵乘法中，$M/N/K$ 用来描述矩阵的三个维度：
 
-# $\underbrace{A}_{M\times K}\times \underbrace{B}_{K\times N} = \underbrace{C}_{M\times N}$
+$$\underbrace{A}_{M\times K}\times \underbrace{B}_{K\times N} = \underbrace{C}_{M\times N}$$
 
 **K 是 “累加维度”。**
 
@@ -1303,3 +1301,60 @@ AKG 是华为开发并已开源的神经网络算子自动生成编译器，面�
 | 求最大值 | \\([1,7,3,4]\\) | 7 |
 | 求最小值 | \\([1,7,3,4]\\) | 1 |
 | 求乘积 | \\([1,2,3,4]\\) | 24 |
+
+![](https://feishu.cn/file/REQpbAGm7owZwPx58clc8VDfnHg)
+
+**计算完一个 $64\times64$ 的输出 tile，需要沿 K 维读取的所有 A、B 分块之和。**
+
+图中完整矩阵的 $K=4096$，每个归约 tile 的 $B_K=32$，所以计算一个输出 tile 需要：
+
+$\frac{K}{B_K}=\frac{4096}{32}=128$轮分块计算。
+
+每一轮需要读取：
+
+- 一个 A tile：$64\times32$，FP16，占 $4\ \mathrm{KiB}$
+- 一个 B tile：$32\times64$，FP16，占 $4\ \mathrm{KiB}$
+
+因此，每轮读取：
+
+$$4+4=8\ \mathrm{KiB}$$
+
+128 轮合计就是：$128\times(4+4) =1024\ \mathrm{KiB} =1\ \mathrm{MiB}$
+
+**需要注意：这里的 “输入工作集” 按图中的口径，指整个计算过程中需要读取的输入总量，不是同时驻留在共享内存里的数据量。**
+
+#### 从 schedule 到片上数据
+
+```Bash
+# compute：数学关系
+C[i, j] = sum(k, A[i, k] * B[k, j])
+
+# schedule：循环坐标和存储位置
+io, ii = split(i, factor=64)
+jo, jj = split(j, factor=64)
+ko, kk = split(k, factor=32)
+reorder(io, jo, ko, ii, jj, kk)
+
+A_L1 = cache_read(A, "L1")
+B_L1 = cache_read(B, "L1")
+C_L0 = cache_write(C, "L0C")
+compute_at(A_L1, ko)
+compute_at(B_L1, ko)
+compute_at(C_L0, jo)
+```
+
+`split` 产生商和余数坐标，`reorder` 使 tile 循环位于块内循环之前，`compute_at` 指定生产者在哪一级消费者循环内生成，`cache_read/cache_write` 指定片上存储位置。AKG 系统的 polyhedral 调度、硬件规格和存储管理 会完成这些关系的自动变换，并继续生成 MTE、Cube、Vector 和同步代码。
+
+### 5.4.5 TileLang-Ascend：把同一份 schedule 写成 tile 程序
+
+TileLang 主要由北京大学和微软研究院研究人员联合完成。它把数据流和调度空间分开：T.copy、T.gemm、T.reduce 表达分块级数据流，T.Pipelined、布局标注、线程绑定和 数据重排表达调度。
+
+AKG 和 TileLang 都表达硬件数据流。AKG 主要依靠 isl、硬件规格和存储管理自动产生调度与搬移；TileLang 则让程序员在分块程序中直接写出更多调度决定。下面的表把同一 GEMM 在两种系统中的表示逐项对齐。
+
+<sheet sheet-id="QlVOpE" token="Bhl7sVjHfh582ztTSVPcgJzdncb"></sheet>
+
+TVM 的自动调优根据硬件实测结果搜索分块、循环顺序等调度方案；让能够调用编译和测试工具的 Agent 修改调度或 kernel 代码，还可以尝试原有调度模板之外的实现。
+
+## 5.5 运行时：提交、重放与动态形状
+
+### 5.5.1 主机准备与加速器计算的重叠
